@@ -1,6 +1,7 @@
 .DELETE_ON_ERROR:
-.PHONY: all run
+.PHONY: all run win
 all: build/dos-uefi.img
+win: build/dos-win.img
 
 # Use a fixed FAT timestamp and volume serial instead of the build clock.
 export SOURCE_DATE_EPOCH := 366422400
@@ -25,19 +26,34 @@ build/font.bin: $(FONT) | build
 	gzip -dc $< | dd bs=1 skip=4 count=4096 status=none > $@
 
 target := x86_64-w64-windows-gnu
-build/loader.obj: loader.c | build
-	clang --target=$(target) -ffreestanding -fshort-wchar -mno-red-zone -fno-stack-protector -Os -Wall -Wextra -Werror -isystem $(EFI) -isystem $(EFI)/x86_64 -c $< -o $@
+build/win-loader.obj build/win-real.bin: flags := -DWIN_BOOT
+build/loader.obj build/win-loader.obj: loader.c | build
+	clang --target=$(target) $(flags) -ffreestanding -fshort-wchar -mno-red-zone -fno-stack-protector -Os -Wall -Wextra -Werror -isystem $(EFI) -isystem $(EFI)/x86_64 -c $< -o $@
 
-build/real.bin: real.asm build/font.bin
+build/real.bin build/win-real.bin: real.asm build/font.bin
+	$(NASM) $(flags) -Werror -f bin $< -o $@
+
+build/WIN.COM: win.asm | build
 	$(NASM) -Werror -f bin $< -o $@
+	touch -d @$(SOURCE_DATE_EPOCH) $@
+
+build/win-floppy.img: build/dos.img build/WIN.COM
+	cp $< $@
+	mcopy -m -i $@ build/WIN.COM ::WIN.COM
 
 build/payload.obj: build/real.bin build/dos.img
-	printf '.section .rdata,"dr"\n.globl payload\npayload: .incbin "build/real.bin"\n.incbin "build/dos.img"\n' | clang --target=$(target) -x assembler -c -o $@ -
+build/win-payload.obj: build/win-real.bin build/win-floppy.img
+build/payload.obj build/win-payload.obj:
+	printf '.section .rdata,"dr"\n.globl payload\npayload: .incbin "%s"\n.incbin "%s"\n' $^ | clang --target=$(target) -x assembler -c -o $@ -
 
 build/BOOTX64.EFI: build/loader.obj build/payload.obj
+build/win.EFI: build/win-loader.obj build/win-payload.obj
+build/BOOTX64.EFI build/win.EFI:
 	lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 /out:$@ $^
 
 build/dos-uefi.img: build/BOOTX64.EFI
+build/dos-win.img: build/win.EFI
+build/dos-uefi.img build/dos-win.img:
 	mformat -C -i $@ -T 32768 -N 0x19810812 -v DOSUEFI ::
 	mmd -i $@ ::/EFI ::/EFI/BOOT
 	mcopy -i $@ $< ::/EFI/BOOT/BOOTX64.EFI

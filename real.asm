@@ -10,7 +10,46 @@ bits 64
 origin: dd 0
 stride: dd 0
 entry:
+%ifdef WIN_BOOT
+    ; Retain the x64 ABI's nonvolatile registers on the firmware stack.
+    pushfq
     cli
+    push rbx
+    push rbp
+    push rsi
+    push rdi
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rel saved_sp], rsp
+    sgdt [rel saved_gdt]
+    sidt [rel saved_idt]
+    mov [rel saved_cs], cs
+    mov [rel saved_ds], ds
+    mov [rel saved_ss], ss
+    mov [rel saved_es], es
+    mov [rel saved_fs], fs
+    mov [rel saved_gs], gs
+    mov rax, cr0
+    mov [rel saved_cr0], eax
+    mov rax, cr3
+    mov [rel saved_cr3], eax
+    mov rax, cr4
+    mov [rel saved_cr4], eax
+    ; Block the firmware's local APIC timer (vector 20h = DOS terminate).
+    ; The legacy PIC's ExtINT delivery is independent of APIC priority.
+    mov rax, cr8
+    mov [rel saved_cr8], eax
+    mov eax, 15
+    mov cr8, rax
+    in al, 0x21
+    mov [rel saved_pic], al
+    in al, 0xa1
+    mov [rel saved_pic+1], al
+%else
+    cli
+%endif
     cld
     lgdt [rel gdtr]
     push 8
@@ -25,6 +64,9 @@ gdt:
     dq 0x00cf92000000ffff       ; 10: flat data for the GOP framebuffer
     dq 0x00009a000000ffff | (BASE << 16) ; 18: 16-bit code at BASE
     dq 0x000092000000ffff       ; 20: 16-bit data
+%ifdef WIN_BOOT
+    dq 0x00af9a000000ffff       ; 28: long-mode return
+%endif
 gdtr: dw $-gdt-1
       dq BASE+gdt
 idtr: dw 0x3ff
@@ -67,6 +109,15 @@ real:
     mov ss, ax
     mov sp, 0x7c00
     lidt [cs:idtr]
+%ifdef WIN_BOOT
+    push cs
+    pop es
+    xor si, si
+    mov di, page_zero
+    mov cx, 1024
+    rep movsd
+    mov es, ax
+%endif
     xor di, di
     mov eax, (SEGMENT_BASE << 16) + default_irq
     mov cx, 256
@@ -92,6 +143,9 @@ real:
     mov word [0x463], 0x3d4
     mov byte [0x484], 24
 
+%ifdef WIN_BOOT
+    vector 0x60, windows
+%endif
     ; Restore the PC interrupt mapping and enable only the 18.2 Hz timer.
     mov al, 0x11
     out 0x20, al
@@ -154,7 +208,98 @@ real:
     xor dx, dx
     jmp 0:0x7c00
 
+%ifdef WIN_BOOT
+heading: db 'UEFI x64  ->  REAL MODE          Type WIN to start Windows          A:  160 KB', 0
+saved_sp: dq 0
+saved_gdt: times 10 db 0
+saved_idt: times 10 db 0
+saved_cs: dw 0
+saved_ds: dw 0
+saved_ss: dw 0
+saved_es: dw 0
+saved_fs: dw 0
+saved_gs: dw 0
+saved_cr0: dd 0
+saved_cr3: dd 0
+saved_cr4: dd 0
+saved_cr8: dd 0
+page_zero: times 4096 db 0
+saved_pic: dw 0
+
+; WIN.COM calls INT 60h. No stack accesses until we're back on OVMF's stack.
+windows:
+    cli
+    cld
+    mov ax, cs
+    mov ds, ax
+    xor ax, ax
+    mov es, ax
+    mov si, page_zero
+    xor di, di
+    mov cx, 1024
+    rep movsd
+    mov al, 0x60
+    out 0x64, al
+    mov al, 0x65                ; enable keyboard interrupts again
+    out 0x60, al
+    mov al, [cs:saved_pic+1]
+    out 0xa1, al
+    mov al, [cs:saved_pic]
+    out 0x21, al
+    lgdt [cs:gdtr]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp dword 8:BASE+resume32
+
+bits 32
+resume32:
+    mov ax, 0x10
+    mov ds, ax
+    mov eax, [BASE+saved_cr4]
+    mov cr4, eax
+    mov eax, [BASE+saved_cr3]
+    mov cr3, eax
+    mov ecx, 0xc0000080
+    rdmsr
+    bts eax, 8
+    wrmsr
+    mov eax, [BASE+saved_cr0]
+    mov cr0, eax
+    jmp 0x28:BASE+resume64
+
+bits 64
+resume64:
+    lgdt [rel saved_gdt]
+    lidt [rel saved_idt]
+    mov ss, [rel saved_ss]
+    mov rsp, [rel saved_sp]
+    mov ds, [rel saved_ds]
+    mov es, [rel saved_es]
+    mov fs, [rel saved_fs]
+    mov gs, [rel saved_gs]
+    movzx eax, word [rel saved_cs]
+    push rax
+    lea rax, [rel firmware]
+    push rax
+    retfq
+firmware:
+    mov eax, [rel saved_cr8]
+    mov cr8, rax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbp
+    pop rbx
+    popfq
+    ret
+bits 16
+%else
 heading: db 'UEFI x64  ->  REAL MODE', '                               ', 'A:  160 KB  /  RAM FLOPPY', 0
+%endif
 default_irq:
     iret
 equipment:

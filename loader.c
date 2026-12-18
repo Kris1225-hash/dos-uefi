@@ -38,6 +38,46 @@ static EFI_STATUS setup_display(EFI_BOOT_SERVICES *bs, struct display *screen) {
     return gop->Blt(gop, &black, EfiBltVideoFill, 0, 0, 0, 0, w, h, 0);
 }
 
+#ifdef WIN_BOOT
+// Give Boot Manager its full device path so it can find the BCD on its own ESP.
+static EFI_STATUS start_windows(EFI_HANDLE image, EFI_BOOT_SERVICES *bs) {
+    EFI_GUID fs = EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID;
+    EFI_GUID dp = EFI_DEVICE_PATH_PROTOCOL_GUID;
+    static const struct {
+        EFI_DEVICE_PATH node;
+        CHAR16 path[sizeof(L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi") / sizeof(CHAR16)];
+        EFI_DEVICE_PATH end;
+    } file = {
+        {MEDIA_DEVICE_PATH, MEDIA_FILEPATH_DP, {sizeof(EFI_DEVICE_PATH) + sizeof(file.path), 0}},
+        L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
+        {END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, {END_DEVICE_PATH_LENGTH, 0}}
+    };
+
+    EFI_HANDLE *volumes, child;
+    UINTN count;
+    EFI_STATUS status = bs->LocateHandleBuffer(ByProtocol, &fs, NULL, &count, &volumes);
+    if (EFI_ERROR(status)) return status;
+    status = EFI_NOT_FOUND;
+    for (UINTN i = 0; i < count; ++i) {
+        EFI_DEVICE_PATH *base, *end, *path;
+        if (EFI_ERROR(bs->HandleProtocol(volumes[i], &dp, (VOID **)&base))) continue;
+        end = base;
+        while (!IsDevicePathEnd(end)) end = NextDevicePathNode(end);
+        UINTN prefix = (UINT8 *)end - (UINT8 *)base;
+        status = bs->AllocatePool(EfiLoaderData, prefix + sizeof file, (VOID **)&path);
+        if (EFI_ERROR(status)) break;
+        bs->CopyMem(path, base, prefix);
+        bs->CopyMem((UINT8 *)path + prefix, (VOID *)&file, sizeof file);
+        status = bs->LoadImage(FALSE, image, path, NULL, 0, &child);
+        bs->FreePool(path);
+        if (status != EFI_NOT_FOUND) break;
+    }
+    bs->FreePool(volumes);
+    if (EFI_ERROR(status)) return status;
+    return bs->StartImage(child, NULL, NULL);
+}
+#endif
+
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     EFI_BOOT_SERVICES *bs = st->BootServices;
     EFI_PHYSICAL_ADDRESS address = BASE;
@@ -54,6 +94,34 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
         return status;
     }
 
+#ifdef WIN_BOOT
+    // Some OVMF builds refuse allocations at address zero. The trampoline
+    // saves and restores page zero while paging and interrupts are disabled.
+    EFI_PHYSICAL_ADDRESS low = 0x1000;
+    status = bs->AllocatePages(AllocateAddress, EfiLoaderData, 0x2f, &low);
+    if (EFI_ERROR(status)) {
+        bs->FreePages(address, SIZE / 4096);
+        st->ConOut->OutputString(st->ConOut, L"DOS: conventional memory unavailable\r\n");
+        return status;
+    }
+    status = bs->SetWatchdogTimer(0, 0, 0, NULL);
+    if (!EFI_ERROR(status)) ((void (*)(void))(BASE + sizeof(struct display)))();
+    bs->FreePages(low, 0x2f);
+    bs->FreePages(address, SIZE / 4096);
+    if (EFI_ERROR(status)) {
+        st->ConOut->OutputString(st->ConOut, L"DOS: cannot pause watchdog\r\n");
+        return status;
+    }
+    st->ConIn->Reset(st->ConIn, TRUE);
+    st->ConOut->ClearScreen(st->ConOut);
+    st->ConOut->OutputString(st->ConOut, L"WIN: back in x64 UEFI. Starting Windows Boot Manager...\r\n");
+    status = start_windows(image, bs);
+    if (EFI_ERROR(status)) {
+        st->ConOut->OutputString(st->ConOut, L"WIN: could not start \\EFI\\Microsoft\\Boot\\bootmgfw.efi\r\n");
+        bs->Stall(5000000);
+    }
+    return status;
+#else
     static EFI_MEMORY_DESCRIPTOR map[2048];
     UINTN key, desc_size;
     UINT32 version;
@@ -66,4 +134,5 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *st) {
     if (EFI_ERROR(status)) return status;
     ((void (*)(void))(BASE + sizeof(struct display)))();
     __builtin_unreachable();
+#endif
 }
