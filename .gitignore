@@ -1,0 +1,14 @@
+/build/
+__pycache__/
+PCDOS100.json
+*.img
+*.ima
+*.raw
+*.qcow2
+*.fd
+*.bin
+*.obj
+*.[eE][fF][iI]
+*.[cC][oO][mM]
+*.[eE][xX][eE]
+*.mp4
